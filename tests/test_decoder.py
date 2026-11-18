@@ -19,6 +19,16 @@ QUOTED = (
     "service_name[text]:'it''s a service: x' version[text]:'v 1 2 3' "
     "sha256[text]:'aa'"
 )
+RECEIPT = (
+    "table public.deployment_receipts: INSERT: deployment_no[text]:'DEP-1' "
+    "artifact_no[integer]:1001 actual_sha256[text]:'ab' "
+    "submitted_at[timestamptz]:'2026-11-18 10:00:00+00'"
+)
+RECEIPT_QUOTED = (
+    "table public.deployment_receipts: INSERT: deployment_no[text]:'D: ''x'' y' "
+    "artifact_no[integer]:42 actual_sha256[text]:'cd' "
+    "submitted_at[timestamptz]:'2026-11-18 10:00:00.123+00'"
+)
 
 
 class DecoderTest(unittest.TestCase):
@@ -39,6 +49,7 @@ class DecoderTest(unittest.TestCase):
         self.assertEqual(m["service_name"], "cart svc")  # 值里有空格
         self.assertEqual(m["version"], "3.1.0")
         self.assertEqual(len(m["sha256"]), 64)
+        self.assertEqual(m["table"], "artifacts")
 
     def test_update_delete(self):
         m = parse_message(UPDATE, "artifacts")
@@ -52,6 +63,27 @@ class DecoderTest(unittest.TestCase):
         m = parse_message(QUOTED, "artifacts")
         self.assertEqual(m["service_name"], "it's a service: x")
         self.assertEqual(m["version"], "v 1 2 3")
+
+    def test_receipt(self):
+        m = parse_message(RECEIPT, "artifacts")
+        self.assertIsNotNone(m)
+        self.assertEqual(m["kind"], "CHANGE")
+        self.assertEqual(m["table"], "deployment_receipts")
+        self.assertEqual(m["change_type"], "INSERT")
+        self.assertEqual(m["deployment_no"], "DEP-1")
+        self.assertEqual(m["artifact_no"], 1001)
+        self.assertEqual(m["actual_sha256"], "ab")
+        self.assertEqual(m["submitted_at"], "2026-11-18 10:00:00+00")
+
+    def test_receipt_quoting_and_custom_table(self):
+        m = parse_message(RECEIPT_QUOTED, "artifacts", receipt_table="deployment_receipts")
+        self.assertEqual(m["deployment_no"], "D: 'x' y")
+        self.assertEqual(m["artifact_no"], 42)
+        # 自定义回执表名
+        other = RECEIPT.replace("deployment_receipts", "rcpt")
+        m2 = parse_message(other, "artifacts", receipt_table="rcpt")
+        self.assertEqual(m2["table"], "rcpt")
+        self.assertEqual(m2["deployment_no"], "DEP-1")
 
     def test_ignored_messages(self):
         self.assertIsNone(parse_message("table public.other: INSERT: x[integer]:1",

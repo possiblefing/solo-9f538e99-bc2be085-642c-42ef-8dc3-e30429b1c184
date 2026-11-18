@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 import psycopg2
+import psycopg2.errors
 import psycopg2.extras
 
 from .config import Settings
@@ -17,6 +18,16 @@ FIXED_COLUMNS = ("artifact_no", "service_name", "version", "sha256")
 
 class SourceError(Exception):
     pass
+
+
+class ReceiptConflict(Exception):
+    """同号回执内容不一致：源库已持久化的回执不可改写。"""
+
+    def __init__(self, existing: dict[str, Any]) -> None:
+        super().__init__(
+            f"deployment_no={existing['deployment_no']} 已存在且内容不同"
+        )
+        self.existing = existing
 
 
 class SourceDB:
@@ -102,6 +113,122 @@ class SourceDB:
                 " FROM artifacts ORDER BY artifact_no"
             )
             return [dict(zip(FIXED_COLUMNS, row)) for row in cur.fetchall()]
+
+    # ------------------------------------------------------------- 回执持久化
+    def insert_receipt(
+        self, deployment_no: str, artifact_no: int, actual_sha256: str
+    ) -> tuple[dict[str, Any], bool]:
+        """在源库事务内持久化部署回执。
+
+        回执先落源库（即使 HTTP 响应丢失，记录仍在），再由逻辑复制流捕获。
+        返回 (回执行, 是否本次新插入)：
+        - 同号同内容重试：不新增、不报错，返回已存在行与 False（幂等）；
+        - 同号异内容：抛 ReceiptConflict，旧行绝不被改写；
+        - 新号：插入并返回 True。
+        """
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT deployment_no, artifact_no, actual_sha256,"
+                " submitted_at FROM deployment_receipts"
+                " WHERE deployment_no=%s",
+                (deployment_no,),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                existing = {
+                    "deployment_no": row[0],
+                    "artifact_no": row[1],
+                    "actual_sha256": row[2],
+                    "submitted_at": row[3].isoformat() if row[3] else None,
+                }
+                if (
+                    existing["artifact_no"] == artifact_no
+                    and existing["actual_sha256"].lower() == actual_sha256.lower()
+                ):
+                    return existing, False
+                raise ReceiptConflict(existing)
+            # 并发同号提交可能双双通过上面的 SELECT，在 INSERT 上撞源库主键：
+            # 用保存点兜住唯一冲突，回滚后重读，按幂等/冲突规则给出确定结论。
+            cur.execute("SAVEPOINT receipt_insert")
+            try:
+                cur.execute(
+                    "INSERT INTO deployment_receipts"
+                    "(deployment_no, artifact_no, actual_sha256)"
+                    " VALUES (%s, %s, %s)"
+                    " RETURNING submitted_at",
+                    (deployment_no, artifact_no, actual_sha256),
+                )
+                submitted_at = cur.fetchone()[0]
+            except psycopg2.errors.UniqueViolation:
+                cur.execute("ROLLBACK TO SAVEPOINT receipt_insert")
+                cur.execute(
+                    "SELECT deployment_no, artifact_no, actual_sha256,"
+                    " submitted_at FROM deployment_receipts"
+                    " WHERE deployment_no=%s",
+                    (deployment_no,),
+                )
+                row = cur.fetchone()
+                existing = {
+                    "deployment_no": row[0],
+                    "artifact_no": row[1],
+                    "actual_sha256": row[2],
+                    "submitted_at": row[3].isoformat() if row[3] else None,
+                }
+                if (
+                    existing["artifact_no"] == artifact_no
+                    and existing["actual_sha256"].lower()
+                    == actual_sha256.lower()
+                ):
+                    return existing, False
+                raise ReceiptConflict(existing)
+        return (
+            {
+                "deployment_no": deployment_no,
+                "artifact_no": artifact_no,
+                "actual_sha256": actual_sha256,
+                "submitted_at": submitted_at.isoformat() if submitted_at else None,
+            },
+            True,
+        )
+
+    def get_receipt(self, deployment_no: str) -> dict[str, Any] | None:
+        """查询源库已持久化的回执（用于响应丢失后重试时确认记录未漏）。"""
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT deployment_no, artifact_no, actual_sha256, submitted_at"
+                " FROM deployment_receipts WHERE deployment_no=%s",
+                (deployment_no,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return {
+                "deployment_no": row[0],
+                "artifact_no": row[1],
+                "actual_sha256": row[2],
+                "submitted_at": row[3].isoformat() if row[3] else None,
+            }
+
+    def count_receipts(self) -> int:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM deployment_receipts")
+            return cur.fetchone()[0]
+
+    def list_receipts(self) -> list[dict[str, Any]]:
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT deployment_no, artifact_no, actual_sha256, submitted_at"
+                " FROM deployment_receipts ORDER BY submitted_at, deployment_no"
+            )
+            return [
+                {
+                    "deployment_no": r[0],
+                    "artifact_no": r[1],
+                    "actual_sha256": r[2],
+                    "submitted_at": r[3].isoformat() if r[3] else None,
+                }
+                for r in cur.fetchall()
+            ]
 
     # ------------------------------------------------------------- 复制槽
     def slot_exists(self, slot_name: str) -> bool:

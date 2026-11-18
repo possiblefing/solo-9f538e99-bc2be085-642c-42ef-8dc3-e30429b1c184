@@ -1,7 +1,7 @@
 """test_decoding 文本消息解析。
 
-源表结构固定（artifact_no / service_name / version / sha256），因此可以按
-列名前缀稳妥切分，避免对空格做通用 split 导致带空格的字符串值被拆坏。
+源库两张固定结构的表，因此可以按列名前缀稳妥切分，避免对空格做通用 split
+导致带空格的字符串值被拆坏。
 
 典型消息：
     BEGIN 12345
@@ -9,16 +9,23 @@
     table public.artifacts: INSERT: artifact_no[integer]:1004 service_name[text]:'svc' version[text]:'1.0' sha256[text]:'aa'
     table public.artifacts: UPDATE: artifact_no[integer]:1004 ...
     table public.artifacts: DELETE: artifact_no[integer]:1004
+    table public.deployment_receipts: INSERT: deployment_no[text]:'D-7' artifact_no[integer]:1001 actual_sha256[text]:'aa' submitted_at[timestamptz]:'2026-...'
 """
 from __future__ import annotations
 
 import re
 from typing import Any
 
-COLUMNS = ("artifact_no", "service_name", "version", "sha256")
+ARTIFACT_COLUMNS = ("artifact_no", "service_name", "version", "sha256")
+RECEIPT_COLUMNS = (
+    "deployment_no",
+    "artifact_no",
+    "actual_sha256",
+    "submitted_at",
+)
+_INT_COLUMNS = {"artifact_no"}
 _OPS = ("INSERT", "UPDATE", "DELETE")
 _TABLE_PREFIX_RE = re.compile(r"^table (\S+): (INSERT|UPDATE|DELETE): ")
-_COL_RE_TEMPLATE = r"{name}\[[^\]]+\]:(?:""null""|(?:'((?:[^']|'')*)'|-?\d+(?:\.\d+)?))"
 
 
 def _unescape_sql_literal(value: str) -> str:
@@ -26,7 +33,8 @@ def _unescape_sql_literal(value: str) -> str:
     return value.replace("''", "'")
 
 
-def _parse_columns(payload: str, table_name: str) -> dict[str, Any] | None:
+def _parse_columns(payload: str, table_name: str,
+                   columns: tuple[str, ...]) -> dict[str, Any] | None:
     if not payload.startswith("table "):
         return None
     head = _TABLE_PREFIX_RE.match(payload)
@@ -41,7 +49,7 @@ def _parse_columns(payload: str, table_name: str) -> dict[str, Any] | None:
 
     # 逐列定位，用下一个列名前缀做边界，保证值里的空格/冒号不会被误切
     starts: list[tuple[int, str]] = []
-    for name in COLUMNS:
+    for name in columns:
         marker = name + "["
         idx = body.find(marker)
         if idx >= 0:
@@ -59,18 +67,19 @@ def _parse_columns(payload: str, table_name: str) -> dict[str, Any] | None:
         elif raw.startswith("'") and raw.endswith("'"):
             result[name] = _unescape_sql_literal(raw[1:-1])
         else:
-            result[name] = int(raw) if name == "artifact_no" else raw
+            result[name] = int(raw) if name in _INT_COLUMNS else raw
 
     if "artifact_no" not in result:
         return None
     return result
 
 
-def parse_message(data: str, table_name: str) -> dict[str, Any] | None:
+def parse_message(data: str, table_name: str,
+                  receipt_table: str = "deployment_receipts") -> dict[str, Any] | None:
     """返回结构化消息：
     {"kind": "BEGIN", "xid": int}
     {"kind": "COMMIT", "xid": int}
-    {"kind": "CHANGE", **change}
+    {"kind": "CHANGE", "table": "artifacts"|"deployment_receipts", **change}
     None = 与本任务无关（其他表、DDL、序列等）。
     """
     if data.startswith("BEGIN "):
@@ -78,8 +87,14 @@ def parse_message(data: str, table_name: str) -> dict[str, Any] | None:
     if data.startswith("COMMIT "):
         return {"kind": "COMMIT", "xid": int(data.split()[1])}
     if data.startswith("table "):
-        change = _parse_columns(data, table_name)
+        change = _parse_columns(data, table_name, ARTIFACT_COLUMNS)
         if change is not None:
             change["kind"] = "CHANGE"
+            change["table"] = table_name
             return change
+        receipt = _parse_columns(data, receipt_table, RECEIPT_COLUMNS)
+        if receipt is not None:
+            receipt["kind"] = "CHANGE"
+            receipt["table"] = receipt_table
+            return receipt
     return None

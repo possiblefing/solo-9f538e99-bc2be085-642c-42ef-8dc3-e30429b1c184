@@ -19,7 +19,10 @@ class Settings:
     )
     slot_name: str = _env("REPLICATION_SLOT", "artifacts_history_slot")
     table_name: str = _env("SOURCE_TABLE", "artifacts")
+    receipt_table: str = _env("RECEIPT_TABLE", "deployment_receipts")
     init_sleep_ms: int = int(_env("CAPTURE_INIT_SLEEP_MS", "0"))
+    # 测试钩子：每个已落盘源事务后额外等待，确定性制造"回执已提交、捕获未追上"
+    capture_delay_ms: int = int(_env("TEST_CAPTURE_DELAY_MS", "0"))
 
     # ---- 测试钩子（生产保持默认关闭）----
     # 设置后，首次基线创建前由应用自己在源库开一个事务写入该行并保持不提交，

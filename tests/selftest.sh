@@ -9,7 +9,14 @@ REPO=$PWD
 # ------------------------------------------------------------- 环境定位
 PGBIN=${PGBIN:-/tmp/pgdeb/extracted/usr/lib/postgresql/15/bin}
 PGCLIENT=${PGCLIENT:-/tmp/pgdeb/client/usr/lib/postgresql/15/bin}
+# 本机 apt-get download 解包的默认位置（见 README 自测附录）
+[ -x "$PGBIN/pg_ctl" ] || PGBIN=/tmp/pgdeb/root/usr/lib/postgresql/15/bin
+[ -x "$PGCLIENT/psql" ] || PGCLIENT=/tmp/pgdeb/root/usr/lib/postgresql/15/bin
+export LD_LIBRARY_PATH=/tmp/pgdeb/root/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}
 export PATH="$PGCLIENT:$PGBIN:$PATH"
+export PYTHONPATH=${PYTHONPATH:-}:/tmp/venv/lib/python3.11/site-packages
+PYBIN=${PYBIN:-/tmp/venv/bin/python}
+[ -x "$PYBIN" ] || PYBIN=python3
 PGDATA=${PGDATA:-/tmp/selftest-pgdata}
 PGPORT=55433
 PGSOCK=/tmp/selftest-pgsock
@@ -41,7 +48,7 @@ start_app(){ # start_app <sqlite_dir> [init_sleep_ms]
   done
   mkdir -p "$dir"
   PG_DSN="$DSN" SQLITE_PATH="$dir/history.db" CAPTURE_INIT_SLEEP_MS="$sleep_ms" \
-    setsid nohup python3 -m uvicorn app.main:app --host 127.0.0.1 \
+    setsid nohup "$PYBIN" -m uvicorn app.main:app --host 127.0.0.1 \
     --port "$APPPORT" > /tmp/selftest-app.log 2>&1 < /dev/null &
   local new_pid=$!
   echo "$new_pid" > /tmp/selftest-app.pid
@@ -76,7 +83,7 @@ force_kill_app(){
   [ -n "$pid" ] && kill -9 $pid 2>/dev/null || true
   sleep 1
 }
-app_pid(){ ps -eo pid,comm,args | awk '$2=="python3" && /uvicorn app.main:app/ {print $1}'; }
+app_pid(){ ps -eo pid,comm,args | awk -v py="$(basename "$PYBIN")" '$2==py && /uvicorn app.main:app/ {print $1}'; }
 pg_ctl_q(){ pg_ctl -D "$PGDATA" -l /tmp/selftest-pg.log "$@"; }
 
 cleanup(){
@@ -155,7 +162,7 @@ start_app_hook(){
   mkdir -p "$SQLDIR"
   PG_DSN="$DSN" SQLITE_PATH="$SQLDIR/history.db" \
     TEST_INFLIGHT_ARTIFACT_NO=2001 TEST_INFLIGHT_SLEEP_S=3 \
-    setsid nohup python3 -m uvicorn app.main:app --host 127.0.0.1 \
+    setsid nohup "$PYBIN" -m uvicorn app.main:app --host 127.0.0.1 \
     --port "$APPPORT" > /tmp/selftest-app.log 2>&1 < /dev/null &
   local new_pid=$!
   echo "$new_pid" > /tmp/selftest-app.pid

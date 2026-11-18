@@ -216,7 +216,9 @@ class CaptureWorker:
             return
 
         data = msg.payload.decode("utf-8")
-        parsed = parse_message(data, self._settings.table_name)
+        parsed = parse_message(
+            data, self._settings.table_name, self._settings.receipt_table
+        )
         if parsed is None:
             # 无关消息（DDL/其他表/序列…）：不回送任何 feedback。
             # 槽位只随"已落盘事务"通过 send_feedback 推进，
@@ -239,6 +241,11 @@ class CaptureWorker:
     def _finish_transaction(self, xid: int, commit_lsn: int,
                             raw_commit_msg: str, msg: Any) -> None:
         changes = getattr(self, "_current_changes", [])
+        # 测试钩子：落盘前暂停，确定性制造"源库已提交、捕获尚未追上"的
+        # 待核对窗口（生产默认 0 关闭）。暂停期间不回送任何 feedback，
+        # 槽位不前进，重启后该事务仍会被重放，不漏不重。
+        if self._settings.capture_delay_ms:
+            self._stop.wait(self._settings.capture_delay_ms / 1000.0)
         # include-timestamp=1 时形如 "COMMIT 12345 (at 2026-11-16 10:00:00.0+00)"
         commit_ts = None
         marker = "(at "

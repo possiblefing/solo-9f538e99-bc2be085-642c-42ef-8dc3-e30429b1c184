@@ -15,3 +15,13 @@ FROM (VALUES
     (1003, 'notify-hub',       '0.9.3', 'ffeeddccbbaa9988776655443322110099887766554433221100998877665544')
 ) AS v(artifact_no, service_name, version, sha256)
 WHERE NOT EXISTS (SELECT 1 FROM artifacts);
+
+-- 部署回执：网页录入后先在源库事务内持久化（即使响应丢失，源库记录仍在），
+-- 再由同一条逻辑复制流按源事务提交顺序捕获到本地，核对结论以回执提交时刻的
+-- 目录为准、落盘后不可变。deployment_no 唯一保证同号重试幂等、异内容冲突。
+CREATE TABLE IF NOT EXISTS deployment_receipts (
+    deployment_no TEXT    PRIMARY KEY,
+    artifact_no   INTEGER NOT NULL,
+    actual_sha256 TEXT    NOT NULL,
+    submitted_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);

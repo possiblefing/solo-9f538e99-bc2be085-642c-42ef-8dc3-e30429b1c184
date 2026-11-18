@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>制品目录历史查询</title>
+<title>制品目录历史查询 · 部署回执核对</title>
 <style>
-  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; }
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; --info:#0969da; }
   * { box-sizing: border-box; }
   body { font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin:0; color:#1f2328; }
   header { background:#24292f; color:#fff; padding:14px 24px; }
@@ -18,7 +18,7 @@
   table { border-collapse:collapse; width:100%; font-size:13px; }
   th, td { border:1px solid var(--bd); padding:6px 8px; text-align:left; vertical-align:top; }
   th { background:var(--bg); }
-  code { background:var(--bg); padding:1px 5px; border-radius:4px; }
+  code { background:var(--bg); padding:1px 5px; border-radius:4px; word-break:break-all; }
   input, select { width:100%; padding:5px 8px; border:1px solid var(--bd); border-radius:6px; font:inherit; }
   button { padding:6px 14px; border:1px solid var(--bd); border-radius:6px; background:var(--bg); cursor:pointer; font:inherit; }
   button.primary { background:#0969da; color:#fff; border-color:#0969da; }
@@ -29,6 +29,10 @@
   .badge.STREAMING { background:#dafbe1; color:var(--ok); }
   .badge.INITIALIZING { background:#fff8c5; color:var(--warn); }
   .badge.ERROR { background:#ffebe9; color:var(--err); }
+  .badge.MATCH { background:#dafbe1; color:var(--ok); }
+  .badge.MISMATCH { background:#ffebe9; color:var(--err); }
+  .badge.NOT_FOUND { background:#fff1e5; color:#bc4c00; }
+  .badge.PENDING { background:#ddf4ff; color:var(--info); }
   .muted { color:#656d76; font-size:12px; }
   .msg { margin-top:8px; font-size:13px; white-space:pre-wrap; }
   .msg.ok { color:var(--ok); } .msg.err { color:var(--err); }
@@ -38,12 +42,16 @@
   .tag.DELETE { color:var(--err); border-color:var(--err); }
   .tag.INSERT, .tag.BASELINE { color:var(--ok); border-color:var(--ok); }
   .tag.UPDATE { color:#0969da; border-color:#0969da; }
+  .receipt-form { display:grid; grid-template-columns: 1fr 1fr; gap:10px; }
+  .receipt-form .wide { grid-column: 1 / -1; }
+  .summary { display:flex; gap:10px; margin-bottom:10px; flex-wrap:wrap; }
+  .summary .pill { border:1px solid var(--bd); border-radius:999px; padding:3px 12px; font-size:12px; background:var(--bg); }
 </style>
 </head>
 <body>
 <header>
-  <h1>制品目录历史查询（PostgreSQL 逻辑复制 → SQLite 仅增日志）</h1>
-  <div class="sub">先落盘、后确认槽位 · 多行事务整体可见 · 删除后重用编号保留旧历史</div>
+  <h1>制品目录历史查询 · 切流部署回执核对</h1>
+  <div class="sub">先落盘、后确认槽位 · 按回执提交时刻目录判定 · 结论冻结不可变 · 同号重试幂等、异内容冲突</div>
 </header>
 <main>
   <section class="card">
@@ -64,17 +72,49 @@
     <div class="msg" id="ops-msg"></div>
   </section>
 
-  <section class="card full">
-    <h2>③ 选择提交点查看旧值（点击一行 = 查看该点整目录）</h2>
+  <section class="card">
+    <h2>③ 录入部署回执</h2>
+    <div class="receipt-form">
+      <div><div class="muted">唯一部署号</div><input id="rc-no" placeholder="如 DEP-2026-0001"></div>
+      <div><div class="muted">制品编号</div><input id="rc-art" type="number" min="1" placeholder="如 1001"></div>
+      <div class="wide"><div class="muted">实际运行制品 SHA-256（64 位十六进制）</div><input id="rc-sha" placeholder="实际 SHA-256"></div>
+      <div class="wide"><button class="primary" onclick="submitReceipt()">提交回执</button>
+        <button onclick="loadOneReceipt()">按部署号查询</button></div>
+    </div>
+    <div class="msg" id="rc-msg"></div>
+  </section>
+
+  <section class="card">
+    <h2>④ 核对规则说明</h2>
     <table>
-      <thead><tr><th>类型</th><th>提交点 LSN</th><th>源事务 xid</th><th>提交时间</th><th>变更行数</th></tr></thead>
-      <tbody id="points"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody>
+      <tr><td><span class="badge MATCH">MATCH</span></td><td>回执提交时刻目录中该编号存在，且 SHA-256 与实际一致</td></tr>
+      <tr><td><span class="badge MISMATCH">MISMATCH</span></td><td>编号存在，但 SHA-256 与提交时刻目录不符</td></tr>
+      <tr><td><span class="badge NOT_FOUND">NOT_FOUND</span></td><td>回执提交时刻目录中该编号不存在（含已删除）</td></tr>
+      <tr><td><span class="badge PENDING">PENDING</span></td><td>回执已提交、捕获尚未追上；不按当前目录提前判定</td></tr>
+    </table>
+    <div class="muted" style="margin-top:8px;">结论在捕获该回执的同一事务内按提交时刻目录冻结，后续换版不改写旧结论。</div>
+  </section>
+
+  <section class="card full">
+    <h2>⑤ 回执与核对状态（含待核对，自动刷新）</h2>
+    <div class="summary" id="rc-summary"></div>
+    <table>
+      <thead><tr><th>部署号</th><th>制品编号</th><th>实际 SHA-256</th><th>状态</th><th>提交点 LSN / xid</th><th>回执提交时刻目录快照</th><th>录入时间</th></tr></thead>
+      <tbody id="receipts"><tr><td colspan="7" class="muted">加载中…</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card full">
+    <h2>⑥ 选择提交点查看旧值（点击一行 = 查看该点整目录）</h2>
+    <table>
+      <thead><tr><th>类型</th><th>提交点 LSN</th><th>源事务 xid</th><th>提交时间</th><th>目录变更行数</th><th>回执数</th></tr></thead>
+      <tbody id="points"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
     </table>
     <div id="dir-wrap" style="margin-top:14px;"></div>
   </section>
 
   <section class="card full">
-    <h2>④ 单编号完整历史（含删除/重用）</h2>
+    <h2>⑦ 单编号完整历史（含删除/重用）</h2>
     <div style="display:flex; gap:8px; max-width:420px;">
       <input id="hist-no" type="number" min="1" placeholder="制品编号，如 1001">
       <button onclick="loadHistory()">查询</button>
@@ -84,7 +124,6 @@
 </main>
 
 <script>
-const SHA = '0'.repeat(64);
 let pointsCache = [];
 
 function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
@@ -109,6 +148,7 @@ async function refreshProgress(){
       <div>最近流消息 LSN</div><div><code>${esc(p.last_message_lsn ?? '-')}</code></div>
       <div>已捕获事务数</div><div>${p.captured_transactions ?? 0}</div>
       <div>历史日志行数</div><div>${p.history_rows ?? 0}</div>
+      <div>已核对回执数</div><div>${p.receipt_rows ?? 0}</div>
       <div>最近错误</div><div>${p.last_error ? '<span style="color:var(--err)">'+esc(p.last_error)+'</span>' : '无'}</div>`;
   } catch(e){ document.getElementById('progress').innerHTML = '<div class="msg err">'+esc(e.message)+'</div>'; }
 }
@@ -162,13 +202,87 @@ async function submitOps(){
   } catch(e){ setMsg('ops-msg', '提交失败（整组已回滚）：'+e.message, 'err'); }
 }
 
+// ------------------------------------------------------------- 部署回执
+async function submitReceipt(){
+  const deployment_no = document.getElementById('rc-no').value.trim();
+  const artifact_no = Number(document.getElementById('rc-art').value);
+  const actual_sha256 = document.getElementById('rc-sha').value.trim();
+  if (!deployment_no) return setMsg('rc-msg','部署号不能为空','err');
+  if (!artifact_no) return setMsg('rc-msg','制品编号必须为正整数','err');
+  if (!/^[0-9a-fA-F]{64}$/.test(actual_sha256)) return setMsg('rc-msg','SHA-256 必须是 64 位十六进制','err');
+  try {
+    const r = await fetch('/api/receipts', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({deployment_no, artifact_no, actual_sha256})
+    });
+    const body = await r.json().catch(()=>({}));
+    if (r.status === 409) {
+      const ex = body.detail?.existing;
+      setMsg('rc-msg', `冲突：部署号 ${esc(deployment_no)} 已存在且内容不同\n`+
+        (ex ? `已存：编号 ${ex.artifact_no} / SHA ${ex.actual_sha256}` : ''), 'err');
+      return;
+    }
+    if (!r.ok) throw Object.assign(new Error(body.detail?.message || r.statusText), {status:r.status});
+    const retry = body.inserted === false ? '（同号同内容重试，返回原状态）' : '';
+    if (body.status === 'PENDING') {
+      setMsg('rc-msg', `回执已提交，状态 PENDING 待核对${retry}：捕获追上后按提交时刻目录出结论，不会按当前目录提前判定`, '');
+    } else {
+      setMsg('rc-msg', `回执已核对：${body.status}${retry}（提交点 ${body.commit_lsn}）`, body.status==='MATCH'?'ok':'err');
+    }
+    refreshReceipts();
+  } catch(e){ setMsg('rc-msg', '提交失败：'+e.message, 'err'); }
+}
+
+async function loadOneReceipt(){
+  const no = document.getElementById('rc-no').value.trim();
+  if (!no) return setMsg('rc-msg','请先填写部署号再查询','err');
+  try {
+    const r = await getJSON('/api/receipts/'+encodeURIComponent(no));
+    setMsg('rc-msg', r.status==='PENDING'
+      ? 'PENDING：源库已提交，等待捕获核对'
+      : `已冻结结论：${r.status}（提交点 ${r.commit_lsn}，结论不可变）`, '');
+    refreshReceipts();
+  } catch(e){ setMsg('rc-msg', '查询失败：'+e.message, e.status===404?'':'err'); }
+}
+
+function dirSnapshotCell(r){
+  if (!r.captured) return '<span class="muted">待捕获后按提交时刻目录判定</span>';
+  const s = r.directory_at_submission;
+  if (!s) return '<span class="muted">提交时刻该编号不存在</span>';
+  return `编号 ${s.artifact_no} · ${esc(s.service_name)} · ${esc(s.version)}<br><code>${esc(s.sha256)}</code>`;
+}
+
+async function refreshReceipts(){
+  const tb = document.getElementById('receipts');
+  try {
+    const r = await getJSON('/api/receipts');
+    const s = r.summary || {};
+    document.getElementById('rc-summary').innerHTML =
+      ['MATCH','MISMATCH','NOT_FOUND','PENDING'].map(k =>
+        `<span class="pill"><span class="badge ${k}">${k}</span> × ${s[k] ?? 0}</span>`).join('');
+    if (!r.receipts.length) { tb.innerHTML='<tr><td colspan="7" class="muted">暂无回执</td></tr>'; return; }
+    tb.innerHTML = r.receipts.map(x => `
+      <tr>
+        <td>${esc(x.deployment_no)}</td>
+        <td>${x.artifact_no}</td>
+        <td><code>${esc(x.actual_sha256)}</code></td>
+        <td><span class="badge ${esc(x.status)}">${esc(x.status)}</span></td>
+        <td>${x.captured ? `<code>${esc(x.commit_lsn)}</code><br><span class="muted">xid ${x.xid}</span>` : '<span class="muted">待捕获</span>'}</td>
+        <td>${dirSnapshotCell(x)}</td>
+        <td class="muted">${esc(x.submitted_at ?? '—')}</td>
+      </tr>`).join('');
+  } catch(e){
+    tb.innerHTML = `<tr><td colspan="7" class="msg err">${esc(e.message)}</td></tr>`;
+  }
+}
+
 // ---------------------------------------------------------------- 提交点
 async function refreshPoints(){
   const tb = document.getElementById('points');
   try {
     const r = await getJSON('/api/points');
     pointsCache = r.points;
-    if (!r.points.length) { tb.innerHTML='<tr><td colspan="5" class="muted">暂无提交点</td></tr>'; return; }
+    if (!r.points.length) { tb.innerHTML='<tr><td colspan="6" class="muted">暂无提交点</td></tr>'; return; }
     tb.innerHTML = r.points.map(p => `
       <tr class="point-row" onclick="viewDirectory('${esc(p.lsn)}')">
         <td><span class="tag ${p.kind}">${esc(p.kind)}</span></td>
@@ -176,9 +290,10 @@ async function refreshPoints(){
         <td>${p.xid ?? '—'}</td>
         <td>${esc(p.commit_ts ?? '—')}</td>
         <td>${p.change_count}</td>
+        <td>${p.receipt_count ?? 0}</td>
       </tr>`).join('');
   } catch(e){
-    tb.innerHTML = `<tr><td colspan="5" class="msg err">${esc(e.status===503 ? '初始化未完成，历史暂不开放' : e.message)}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="6" class="msg err">${esc(e.status===503 ? '初始化未完成，历史暂不开放' : e.message)}</td></tr>`;
   }
 }
 
@@ -213,9 +328,10 @@ async function loadHistory(){
 }
 
 addOp('insert');
-refreshProgress(); refreshPoints();
+refreshProgress(); refreshPoints(); refreshReceipts();
 setInterval(refreshProgress, 3000);
 setInterval(refreshPoints, 5000);
+setInterval(refreshReceipts, 2000);
 </script>
 </body>
 </html>
